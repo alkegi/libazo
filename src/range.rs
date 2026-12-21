@@ -3,6 +3,11 @@
 const MSB: u64 = 0x80000000;
 const SMSB: u64 = 0x40000000;
 const MASK: u64 = 0xFFFFFFFF;
+/// Maximum zero-padded bits allowed past the end of a compressed block.
+/// A 32-bit range decoder may read up to 32 bits of initial lookahead plus up
+/// to 32 bits during final rescale; anything further indicates a truncated or
+/// crafted block spinning on EOF zero bits.
+const MAX_EOF_OVERREAD_BITS: usize = 64;
 
 pub struct RangeDecoder<'a> {
     reader: BitReader<'a>,
@@ -77,6 +82,12 @@ impl<'a> RangeDecoder<'a> {
         self.reader.pos == self.reader.data.len()
     }
 
+    /// True once the decoder has read more zero-padded bits past EOF than a
+    /// valid 32-bit range coder can legitimately need for lookahead/flush.
+    pub fn eof_exceeded(&self) -> bool {
+        self.reader.overread_bits > MAX_EOF_OVERREAD_BITS
+    }
+
     fn rescale(&mut self) {
         // Phase 1: MSB convergence
         while (self.low & MSB) == (self.up & MSB) {
@@ -101,6 +112,8 @@ struct BitReader<'a> {
     pos: usize,
     bit_pos: u8, // bits remaining in current byte (8..1)
     current: u8,
+    at_eof: bool,
+    overread_bits: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -110,6 +123,8 @@ impl<'a> BitReader<'a> {
             pos: 0,
             bit_pos: 0,
             current: 0,
+            at_eof: false,
+            overread_bits: 0,
         }
     }
 
@@ -120,8 +135,12 @@ impl<'a> BitReader<'a> {
                 self.pos += 1;
             } else {
                 self.current = 0; // Read beyond buffer
+                self.at_eof = true;
             }
             self.bit_pos = 8;
+        }
+        if self.at_eof {
+            self.overread_bits = self.overread_bits.saturating_add(1);
         }
         self.bit_pos -= 1;
         (self.current >> self.bit_pos) & 1
