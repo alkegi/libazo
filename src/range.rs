@@ -30,30 +30,41 @@ impl<'a> RangeDecoder<'a> {
 
     /// Decode a uniform symbol with `total_bit` bits.
     pub fn decode_uniform(&mut self, total_bit: u32) -> u32 {
+        assert!(total_bit < 32, "total_bit must be < 32");
+        let old_up = self.up;
+        let range = self.up - self.low + 1;
         // `.max(1)` guards against division by zero; the range invariant keeps
         // the width well above `2^total_bit` in practice, but never rely on it.
-        let t = ((self.up - self.low + 1) >> total_bit).max(1);
-        // Clamp to `total_bit` bits. For a well-formed stream `value` is always
-        // in range, but `t` is floored, so a crafted stream can drive `value`
-        // past `2^total_bit` and yield an out-of-range distance/length code
-        // (which would later index a fixed-size table out of bounds).
-        let value = ((self.tag - self.low) / t).min((1u64 << total_bit) - 1);
-        self.up = self.low + t * (value + 1) - 1;
-        self.low += t * value;
+        let t = (range >> total_bit).max(1);
+        let max_val = (1u64 << total_bit) - 1;
+        // Clamp to `total_bit` bits. For a well-formed stream `raw_value` is
+        // always in range, but `t` is floored, so a crafted stream can drive
+        // `raw_value` past `max_val` and yield an out-of-range distance/length
+        // code. Keep `old_up` in that case so `low <= tag <= up <= MASK` holds.
+        let raw_value = self.tag.saturating_sub(self.low) / t;
+        let value = raw_value.min(max_val);
+        self.up = if raw_value > max_val {
+            old_up
+        } else {
+            (self.low + t * (value + 1) - 1).min(old_up)
+        };
+        self.low = (self.low + t * value).min(self.tag);
         self.rescale();
         value as u32
     }
 
     /// Decode a boolean given cumCount (probability of 0) and total_bit.
     pub fn decode_boolean(&mut self, cum_count: u32, total_bit: u32) -> u32 {
+        assert!(total_bit < 32, "total_bit must be < 32");
+        let old_up = self.up;
         let t = ((self.up - self.low + 1) >> total_bit).max(1);
-        let v = (self.tag - self.low) / t;
+        let v = self.tag.saturating_sub(self.low) / t;
         if v >= cum_count as u64 {
-            self.low += t * cum_count as u64;
+            self.low = (self.low + t * cum_count as u64).min(self.tag);
             self.rescale();
             1
         } else {
-            self.up = self.low + t * cum_count as u64 - 1;
+            self.up = (self.low + t * cum_count as u64 - 1).min(old_up);
             self.rescale();
             0
         }
@@ -176,5 +187,92 @@ mod tests {
         rd.initialize();
         let val = rd.decode_uniform(1);
         assert!(val <= 1);
+    }
+
+    #[test]
+    fn decode_uniform_preserves_invariant_on_non_divisible_range() {
+        // range = 11, total_bit = 2 => t = 2, max_val = 3.
+        // tag = 9 yields raw_value = 4 > 3 (in the division remainder).
+        // Previously this set up = 7 < tag = 9, which broke low <= tag <= up
+        // and caused tag - low underflow on subsequent decodes.
+        let data = [0xFF; 16];
+        let mut rd = RangeDecoder::new(&data);
+        rd.low = 0;
+        rd.up = 10;
+        rd.tag = 9;
+
+        let val = rd.decode_uniform(2);
+        assert_eq!(val, 3);
+        assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+
+        let _ = rd.decode_uniform(4);
+        assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+        let _ = rd.decode_boolean(2048, 12);
+        assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+    }
+
+    #[test]
+    fn decode_uniform_top_bucket_exact_when_in_range() {
+        // range = 11, total_bit = 2 => t = 2, max_val = 3.
+        // tag = 7 yields raw_value = 3 == max_val (valid top bucket).
+        // Before rescale, up should be 0 + 2 * 4 - 1 = 7 (not old_up = 10).
+        let data = [0x00; 16];
+        let mut rd = RangeDecoder::new(&data);
+        rd.low = 0;
+        rd.up = 10;
+        rd.tag = 7;
+
+        let val = rd.decode_uniform(2);
+        assert_eq!(val, 3);
+        assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+    }
+
+    #[test]
+    fn decode_boolean_preserves_invariant_when_range_smaller_than_total() {
+        // range = 256 < (1 << 12), so t clamps to 1.
+        // Previously self.up became 0xFFFF_FF00 + 2048 - 1 > MASK.
+        let data = [0x55; 16];
+        let mut rd = RangeDecoder::new(&data);
+        rd.low = 0xFFFF_FF00;
+        rd.up = 0xFFFF_FFFF;
+        rd.tag = 0xFFFF_FF80;
+
+        let bit = rd.decode_boolean(2048, 12);
+        assert_eq!(bit, 0);
+        assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+
+        let _ = rd.decode_boolean(2048, 12);
+        assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+    }
+
+    #[test]
+    fn malformed_bitstreams_preserve_range_invariant() {
+        let patterns: &[&[u8]] = &[
+            &[0xFF; 32],
+            &[0xFE; 32],
+            &[0x00; 32],
+            &[0x80; 32],
+            &[0x7F; 32],
+            &[0xAA, 0x55, 0xF0, 0x0F, 0xFF, 0x01, 0x80, 0x7E],
+        ];
+        for &pat in patterns {
+            let mut rd = RangeDecoder::new(pat);
+            rd.initialize();
+            assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+            for step in 0..40u32 {
+                let cum10 = 1 + ((step * 173) % 1023);
+                let _ = rd.decode_boolean(cum10, 10);
+                assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+
+                let cum12 = 1 + ((step * 613) % 4095);
+                let _ = rd.decode_boolean(cum12, 12);
+                assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+
+                let bits = step % 28;
+                let u = rd.decode_uniform(bits);
+                assert!(u < (1u32 << bits));
+                assert!(rd.low <= rd.tag && rd.tag <= rd.up && rd.up <= MASK);
+            }
+        }
     }
 }
