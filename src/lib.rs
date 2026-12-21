@@ -13,7 +13,7 @@ pub(crate) mod table;
 pub mod x86;
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{self, Cursor, Read, Write};
 
 use self::match_code::MatchCode;
 use self::model::BoolState;
@@ -63,6 +63,55 @@ pub type DecryptFn<'a> = &'a mut dyn FnMut(&mut [u8]);
 /// block buffer is live at a time, so this also bounds peak memory.
 const MAX_BLOCK_SIZE: usize = 256 * 1024 * 1024;
 
+/// Decompress an in-memory AZO stream into a `Vec<u8>`.
+///
+/// `max_output` bounds the total number of decompressed bytes across all
+/// blocks; pass `None` to allow any output up to the per-block safety ceiling.
+///
+/// # Examples
+///
+/// ```
+/// // Minimal valid AZO stream: version 0x31, flags 0x00, terminal block (12 zero bytes).
+/// let stream = [0x31, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// let output = libazo::decompress(&stream, Some(1024)).unwrap();
+/// assert!(output.is_empty());
+/// ```
+pub fn decompress(input: &[u8], max_output: Option<u64>) -> Result<Vec<u8>, AzoError> {
+    let mut out = Vec::new();
+    extract_azo(
+        &mut Cursor::new(input),
+        &mut out,
+        input.len() as u64,
+        max_output,
+        None,
+    )?;
+    Ok(out)
+}
+
+fn read_stream_exact<R: Read>(
+    reader: &mut R,
+    remaining: &mut u64,
+    buf: &mut [u8],
+    decrypt: &mut Option<DecryptFn<'_>>,
+) -> Result<(), AzoError> {
+    let want = buf.len() as u64;
+    if want > *remaining {
+        return Err(AzoError::Failed("truncated AZO stream".into()));
+    }
+    reader.read_exact(buf).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            AzoError::Failed("truncated AZO stream".into())
+        } else {
+            AzoError::Io(e)
+        }
+    })?;
+    *remaining -= want;
+    if let Some(f) = decrypt.as_mut() {
+        f(buf);
+    }
+    Ok(())
+}
+
 /// Extract an AZO compressed stream.
 ///
 /// Reads `compressed_size` bytes from `reader`, optionally decrypts them
@@ -77,29 +126,18 @@ pub fn extract_azo<R: Read, W: Write>(
     writer: &mut W,
     compressed_size: u64,
     max_output: Option<u64>,
-    decrypt: Option<DecryptFn<'_>>,
+    mut decrypt: Option<DecryptFn<'_>>,
 ) -> Result<u32, AzoError> {
-    // Grow from the bytes actually present rather than pre-allocating the
-    // declared size, so a bogus compressed_size can't trigger a huge alloc.
-    let mut data = Vec::new();
-    if reader
-        .by_ref()
-        .take(compressed_size)
-        .read_to_end(&mut data)? as u64
-        != compressed_size
-    {
-        return Err(AzoError::Failed("truncated AZO stream".into()));
-    }
-    if let Some(f) = decrypt {
-        f(&mut data);
-    }
-
-    if data.len() < 2 {
+    if compressed_size < 2 {
         return Err(AzoError::Failed("data too short".into()));
     }
 
-    let version = data[0];
-    let flags = data[1];
+    let mut remaining = compressed_size;
+    let mut stream_hdr = [0u8; 2];
+    read_stream_exact(reader, &mut remaining, &mut stream_hdr, &mut decrypt)?;
+
+    let version = stream_hdr[0];
+    let flags = stream_hdr[1];
     if version != 0x31 {
         return Err(AzoError::Failed(format!(
             "unsupported AZO version: {version}"
@@ -108,26 +146,26 @@ pub fn extract_azo<R: Read, W: Write>(
     let x86_filter_enabled = flags & 0x01 != 0;
 
     let mut hasher = crc::Crc32::new();
-    let mut pos = 2;
     let mut total_output: u64 = 0;
 
     loop {
-        if pos + 12 > data.len() {
+        if remaining < 12 {
             return Err(AzoError::Failed("truncated block header".into()));
         }
+        let mut hdr = [0u8; 12];
+        read_stream_exact(reader, &mut remaining, &mut hdr, &mut decrypt)?;
 
-        let block_size = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap());
-        let compress_size = u32::from_be_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        let check_value = u32::from_be_bytes(data[pos + 8..pos + 12].try_into().unwrap());
-        pos += 12;
+        let block_size = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+        let compress_size = u32::from_be_bytes(hdr[4..8].try_into().unwrap());
+        let check_value = u32::from_be_bytes(hdr[8..12].try_into().unwrap());
+
+        if (block_size ^ compress_size) != check_value {
+            return Err(AzoError::Failed("block check value mismatch".into()));
+        }
 
         // Terminal block: both sizes zero.
         if block_size == 0 && compress_size == 0 {
             break;
-        }
-
-        if (block_size ^ compress_size) != check_value {
-            return Err(AzoError::Failed("block check value mismatch".into()));
         }
 
         // A non-terminal block must produce output and be backed by data;
@@ -153,17 +191,29 @@ pub fn extract_azo<R: Read, W: Write>(
                 .ok_or_else(|| AzoError::Failed("output exceeds max_output".into()))?;
         }
 
-        let block_end = pos
-            .checked_add(compress_size as usize)
-            .filter(|&e| e <= data.len())
-            .ok_or_else(|| AzoError::Failed("truncated block data".into()))?;
-        let block_data = &data[pos..block_end];
-        pos = block_end;
+        if compress_size as u64 > remaining {
+            return Err(AzoError::Failed("truncated block data".into()));
+        }
+
+        // Grow from bytes actually read rather than pre-allocating untrusted
+        // `compress_size` upfront.
+        let mut block_data = Vec::new();
+        let read = reader
+            .by_ref()
+            .take(compress_size as u64)
+            .read_to_end(&mut block_data)?;
+        if read as u64 != compress_size as u64 {
+            return Err(AzoError::Failed("truncated block data".into()));
+        }
+        remaining -= compress_size as u64;
+        if let Some(f) = decrypt.as_mut() {
+            f(&mut block_data);
+        }
 
         let mut output = if compress_size == block_size {
-            block_data.to_vec()
+            block_data
         } else {
-            decompress_block(block_data, block_size as usize)?
+            decompress_block(&block_data, block_size as usize)?
         };
 
         if x86_filter_enabled {
@@ -174,6 +224,16 @@ pub fn extract_azo<R: Read, W: Write>(
         writer.write_all(&output)?;
     }
 
+    // Ensure the reader actually provides any declared remaining stream bytes
+    // (preserving strict `compressed_size` accounting without buffering them).
+    if remaining > 0 {
+        let mut tail_buf = [0u8; 4096];
+        while remaining > 0 {
+            let chunk = remaining.min(tail_buf.len() as u64) as usize;
+            read_stream_exact(reader, &mut remaining, &mut tail_buf[..chunk], &mut decrypt)?;
+        }
+    }
+
     Ok(hasher.finalize())
 }
 
@@ -181,20 +241,28 @@ fn decompress_block(data: &[u8], block_size: usize) -> Result<Vec<u8>, AzoError>
     let mut entropy = RangeDecoder::new(data);
     entropy.initialize();
 
-    let mut buf = vec![0u8; block_size];
+    // Avoid pre-allocating up to MAX_BLOCK_SIZE for tiny crafted payloads; grow
+    // as symbols are decoded so an invalid/EOF-spinning stream fails cheaply.
+    let initial_cap = block_size.min(data.len().saturating_mul(16).max(4096));
+    let mut buf = Vec::with_capacity(initial_cap);
 
     let mut alpha = PredictProb::new(256, 256, 5);
     let mut match_flag = BoolState::new(8);
     let mut match_code = MatchCode::new();
 
-    buf[0] = alpha.decode(&mut entropy, 0) as u8;
+    buf.push(alpha.decode(&mut entropy, 0) as u8);
 
-    let mut i = 1;
-    while i < block_size {
+    while buf.len() < block_size {
+        if entropy.eof_exceeded() {
+            return Err(AzoError::Failed(
+                "unexpected end of compressed block".into(),
+            ));
+        }
+
+        let i = buf.len();
         if match_flag.decode(&mut entropy) == 0 {
             let context = buf[i - 1] as usize;
-            buf[i] = alpha.decode(&mut entropy, context) as u8;
-            i += 1;
+            buf.push(alpha.decode(&mut entropy, context) as u8);
         } else {
             let (distance, length) = match_code.decode(&mut entropy, i as u32);
 
@@ -210,11 +278,18 @@ fn decompress_block(data: &[u8], block_size: usize) -> Result<Vec<u8>, AzoError>
             }
 
             let src_start = i - distance as usize;
+            buf.reserve(length as usize);
             for j in 0..length as usize {
-                buf[i + j] = buf[src_start + j];
+                let b = buf[src_start + j];
+                buf.push(b);
             }
-            i += length as usize;
         }
+    }
+
+    if entropy.eof_exceeded() {
+        return Err(AzoError::Failed(
+            "unexpected end of compressed block".into(),
+        ));
     }
 
     if !entropy.fully_consumed() {
@@ -315,5 +390,64 @@ mod tests {
             matches!(&r, Err(AzoError::Failed(msg)) if msg.contains("invalid match: length=")),
             "expected invalid match length error, got: {r:?}"
         );
+    }
+
+    #[test]
+    fn rejects_15byte_256mib_eof_spin_quickly() {
+        // 15-byte crafted stream declaring block_size = 256 MiB, compress_size = 1.
+        // Must reject via EOF overread guard without allocating 256 MiB or spinning.
+        let s = block_stream(MAX_BLOCK_SIZE as u32, 1, &[0x00]);
+        let start = std::time::Instant::now();
+        let r = run(&s);
+        assert!(matches!(r, Err(AzoError::Failed(_))));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(1),
+            "EOF spin guard took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn rejects_max_output_before_reading_large_payload() {
+        // Stream declares compressed_size = 1 GiB backed by an infinite zero
+        // reader, with block_size = 256 > max_output = 100. Must reject on the
+        // 12-byte block header without buffering the payload.
+        struct HeaderThenZeros {
+            header: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for HeaderThenZeros {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.pos < self.header.len() {
+                    let n = (self.header.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.header[self.pos..self.pos + n]);
+                    self.pos += n;
+                    Ok(n)
+                } else {
+                    buf.fill(0);
+                    Ok(buf.len())
+                }
+            }
+        }
+        let header = block_stream(256, 1024 * 1024, &[]);
+        let mut reader = HeaderThenZeros { header, pos: 0 };
+        let mut out = Vec::new();
+        let r = extract_azo(&mut reader, &mut out, 1 << 30, Some(100), None);
+        assert!(matches!(r, Err(AzoError::Failed(msg)) if msg.contains("max_output")));
+    }
+
+    #[test]
+    fn rejects_bad_terminal_check_value() {
+        let mut s = vec![0x31, 0x00];
+        s.extend_from_slice(&0u32.to_be_bytes());
+        s.extend_from_slice(&0u32.to_be_bytes());
+        s.extend_from_slice(&1u32.to_be_bytes()); // bad check_value
+        assert!(matches!(run(&s), Err(AzoError::Failed(_))));
+    }
+
+    #[test]
+    fn decompress_helper_works() {
+        let terminal = [0x31, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(decompress(&terminal, Some(0)).unwrap(), b"");
     }
 }
