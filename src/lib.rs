@@ -203,12 +203,14 @@ fn decompress_block(data: &[u8], block_size: usize) -> Result<Vec<u8>, AzoError>
                     "invalid match: distance={distance}, pos={i}"
                 )));
             }
+            if length == 0 || length as usize > block_size - i {
+                return Err(AzoError::Failed(format!(
+                    "invalid match: length={length}, pos={i}, block_size={block_size}"
+                )));
+            }
 
             let src_start = i - distance as usize;
             for j in 0..length as usize {
-                if i + j >= block_size {
-                    break;
-                }
                 buf[i + j] = buf[src_start + j];
             }
             i += length as usize;
@@ -298,5 +300,20 @@ mod tests {
         let data = [0x31u8, 0x00];
         let r = extract_azo(&mut Cursor::new(&data[..]), &mut out, 100, None, None);
         assert!(matches!(r, Err(AzoError::Failed(_))));
+    }
+
+    #[test]
+    fn rejects_match_length_overshoot() {
+        // block_size = 2, payload = [0xFF; 5]:
+        // decodes buf[0] = 0xFF, then match_flag = 1, reuse = 1,
+        // match_recent_flag = 1, slot = 1 => distance = 1, length = 3.
+        // At pos = 1 with block_size = 2, length = 3 overshoots the block.
+        let mut s = block_stream(2, 5, &[0xFF; 5]);
+        s.extend_from_slice(&[0u8; 12]); // terminal block
+        let r = run(&s);
+        assert!(
+            matches!(&r, Err(AzoError::Failed(msg)) if msg.contains("invalid match: length=")),
+            "expected invalid match length error, got: {r:?}"
+        );
     }
 }
