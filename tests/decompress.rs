@@ -215,3 +215,65 @@ fn test_reader_too_short() {
     let result = libazo::extract_azo(&mut Cursor::new(&data), &mut output, 100, None, None);
     assert!(result.is_err());
 }
+
+#[test]
+fn test_adversarial_malformed_streams_do_not_panic() {
+    let payloads: &[&[u8]] = &[
+        &[0xFF; 16],
+        &[0xFE; 16],
+        &[0x00; 16],
+        &[0x80; 16],
+        &[0x7F; 16],
+        &[0xFF, 0x00, 0xFF, 0x00, 0xAA, 0x55, 0x12, 0x34],
+    ];
+    for &payload in payloads {
+        for &block_size in &[1u32, 2, 16, 256, 4096] {
+            let compress_size = payload.len() as u32;
+            let mut s = vec![0x31, 0x00];
+            s.extend_from_slice(&block_size.to_be_bytes());
+            s.extend_from_slice(&compress_size.to_be_bytes());
+            s.extend_from_slice(&(block_size ^ compress_size).to_be_bytes());
+            s.extend_from_slice(payload);
+            s.extend_from_slice(&[0u8; 12]);
+
+            let mut out = Vec::new();
+            let _ = libazo::extract_azo(&mut Cursor::new(&s), &mut out, s.len() as u64, None, None);
+        }
+    }
+
+    // Mutated and truncated copies of a real fixture must fail cleanly without panicking.
+    let gpl = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/gpl.txt.azo"
+    ))
+    .expect("read gpl.txt.azo");
+
+    for trunc in [0usize, 1, 2, 13, 14, 18, 64, gpl.len() - 1] {
+        let mut out = Vec::new();
+        let slice = &gpl[..trunc];
+        assert!(
+            libazo::extract_azo(
+                &mut Cursor::new(slice),
+                &mut out,
+                slice.len() as u64,
+                None,
+                None
+            )
+            .is_err(),
+            "truncated fixture at {trunc} should fail"
+        );
+    }
+
+    for pos in (14..gpl.len() - 12).step_by(97) {
+        let mut corrupted = gpl.clone();
+        corrupted[pos] ^= 0xFF;
+        let mut out = Vec::new();
+        let _ = libazo::extract_azo(
+            &mut Cursor::new(&corrupted),
+            &mut out,
+            corrupted.len() as u64,
+            None,
+            None,
+        );
+    }
+}
